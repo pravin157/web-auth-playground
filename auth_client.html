@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Auth Lab</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { max-width: 68rem; margin: 0 auto; padding: 2rem 1rem; color: #17243a; background: #eef2f7; font: 1rem/1.55 Inter, sans-serif; }
+    h1, h2, p { margin: 0 0 .65rem; }
+    h2 { font-size: 1.2rem; }
+    form, section { padding: 1rem; border: 1px solid #cbd5e1; border-radius: .75rem; background: #fff; }
+    form, .controls { display: flex; gap: .6rem; flex-wrap: wrap; align-items: end; }
+    label { display: grid; gap: .2rem; }
+    input, button { font: inherit; border-radius: .35rem; padding: .4rem .6rem; }
+    input { width: min(100%, 14rem); border: 1px solid #64748b; }
+    button { cursor: pointer; border: 1px solid #16448c; background: #e8f0ff; color: #16396e; }
+    button:hover { background: #d7e6ff; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr)); gap: 1rem; margin: 1rem 0; }
+    pre { margin: 0; padding: 1rem; border-radius: .4rem; background: #152238; color: #f2f7ff; white-space: pre-wrap; overflow-wrap: anywhere; }
+    code, pre { font-family: 'IBM Plex Mono', monospace; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Local Auth Lab</h1>
+    <p>Demo accounts are <code>alice / alice-demo</code> (member) and <code>bob / bob-demo</code> (admin).</p>
+  </header>
+  <form id="credentials" method="post" action="/session/login" autocomplete="off" aria-label="Demo credentials">
+    <label>Username <input name="username" value="alice" required></label>
+    <label>Password <input name="password" type="password" value="alice-demo" required></label>
+    <button type="submit" data-action="session-login">Sign in with session</button>
+    <button type="submit" data-action="jwt-login">Issue JWT</button>
+  </form>
+  <main>
+    <div class="grid">
+      <section>
+        <h2>Web session</h2>
+        <p>The browser sends a cookie containing a session ID. The server looks up the user by that ID.</p>
+        <div class="controls">
+          <button data-action="session-me">Get session profile</button>
+          <button data-action="session-logout">Sign out</button>
+        </div>
+      </section>
+      <section>
+        <h2>JWT</h2>
+        <p>The client sends a signed token as a Bearer credential. It expires after 60 seconds.</p>
+        <div class="controls">
+          <button data-action="jwt-me">Get JWT profile</button>
+          <button data-action="jwt-decode">Decode JWT</button>
+          <button data-action="jwt-clear">Forget JWT</button>
+        </div>
+      </section>
+      <section>
+        <h2>OAuth access and refresh tokens</h2>
+        <p>Sign in with a session first. Approve access to sample notes, then try the API before and after the access token expires in 20 seconds.</p>
+        <div class="controls">
+          <button data-action="oauth-start">Start consent</button>
+          <button data-action="oauth-notes">Read notes</button>
+          <button data-action="oauth-refresh">Refresh access</button>
+        </div>
+      </section>
+      <section>
+        <h2>Authentication and authorization</h2>
+        <p>Try the same admin route signed out, signed in as Alice, and signed in as Bob.</p>
+        <button data-action="session-admin">Open admin resource</button>
+      </section>
+    </div>
+    <section aria-labelledby="trace-title">
+      <h2 id="trace-title">Latest result</h2>
+      <pre id="result" role="status">Choose an action to see its result here.</pre>
+    </section>
+  </main>
+  <script>
+    const clientId = 'auth-lab-browser';
+    const redirectUri = location.origin + '/oauth/callback';
+    const credentials = document.querySelector('#credentials');
+    const result = document.querySelector('#result');
+    let jwt = '';
+    let tokens;
+
+    function display(title, value) {
+      result.textContent = title + '\n\n' + JSON.stringify(value, null, 2);
+    }
+
+    async function request(path, { form, bearer } = {}) {
+      const method = form ? 'POST' : 'GET';
+      const headers = bearer ? { Authorization: 'Bearer ' + bearer } : {};
+      const response = await fetch(path, { method, headers, body: form });
+      return { ok: response.ok, title: `${method} ${path} → ${response.status}`, data: await response.json() };
+    }
+
+    async function showRequest(path, options) {
+      const response = await request(path, options);
+      display(response.title, response.data);
+    }
+
+    async function receiveTokens(form) {
+      const response = await request('/oauth/token', { form: new URLSearchParams({ client_id: clientId, ...form }) });
+      if (!response.ok) {
+        display(response.title, response.data);
+        return;
+      }
+      tokens = response.data;
+      display(response.title, {
+        grant_type: form.grant_type,
+        scope: tokens.scope,
+        access_token: '…' + tokens.access_token.slice(-8),
+        refresh_token: '…' + tokens.refresh_token.slice(-8),
+        expires_in_seconds: tokens.expires_in,
+      });
+    }
+
+    function base64url(bytes) {
+      return btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+    }
+
+    async function startConsent() {
+      const session = await request('/session/me');
+      if (!session.ok) {
+        display(session.title, session.data);
+        return;
+      }
+      const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+      const state = base64url(crypto.getRandomValues(new Uint8Array(32)));
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+      sessionStorage.setItem('auth-lab-pkce', JSON.stringify({ verifier, state }));
+      const params = new URLSearchParams({
+        client_id: clientId, redirect_uri: redirectUri, response_type: 'code', scope: 'notes:read',
+        code_challenge_method: 'S256', code_challenge: base64url(new Uint8Array(digest)), state,
+      });
+      location.assign('/oauth/authorize?' + params);
+    }
+
+    async function handleCallback() {
+      const params = new URLSearchParams(location.search);
+      const pending = JSON.parse(sessionStorage.getItem('auth-lab-pkce'));
+      sessionStorage.removeItem('auth-lab-pkce');
+      history.replaceState(null, '', '/');
+      if (!pending || params.get('state') !== pending.state) {
+        display('OAuth callback', { error: 'State did not match. Start consent again.' });
+      } else if (params.has('error')) {
+        display('OAuth callback', { error: params.get('error') });
+      } else {
+        await receiveTokens({
+          grant_type: 'authorization_code', code: params.get('code') || '',
+          redirect_uri: redirectUri, code_verifier: pending.verifier,
+        });
+      }
+    }
+
+    function decodeSegment(segment) {
+      const padded = segment.replaceAll('-', '+').replaceAll('_', '/').padEnd(Math.ceil(segment.length / 4) * 4, '=');
+      const bytes = Uint8Array.from(atob(padded), char => char.charCodeAt(0));
+      return JSON.parse(new TextDecoder().decode(bytes));
+    }
+
+    const actions = {
+      'session-login': () => showRequest('/session/login', { form: new URLSearchParams(new FormData(credentials)) }),
+      'session-me': () => showRequest('/session/me'),
+      'session-logout': () => showRequest('/session/logout', { form: new URLSearchParams() }),
+      'session-admin': () => showRequest('/session/admin'),
+      'jwt-login': async () => {
+        const response = await request('/jwt/login', { form: new URLSearchParams(new FormData(credentials)) });
+        if (response.ok) jwt = response.data.jwt;
+        display(response.title, response.data);
+      },
+      'jwt-me': () => showRequest('/jwt/me', { bearer: jwt }),
+      'jwt-decode': () => {
+        if (!jwt) {
+          display('Decode JWT', { message: 'Issue a JWT first.' });
+          return;
+        }
+        const [header, payload, signature] = jwt.split('.');
+        display('Decoded locally in the browser', { header: decodeSegment(header), payload: decodeSegment(payload), signature });
+      },
+      'jwt-clear': () => {
+        jwt = '';
+        display('JWT removed from this page', { message: 'Get JWT profile now sends no Bearer credential.' });
+      },
+      'oauth-start': startConsent,
+      'oauth-notes': () => showRequest('/api/notes', { bearer: tokens?.access_token }),
+      'oauth-refresh': () => {
+        if (!tokens) {
+          display('Refresh access', { message: 'Complete consent first.' });
+          return;
+        }
+        return receiveTokens({ grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+      },
+    };
+
+    async function run(action) {
+      const buttons = document.querySelectorAll('button');
+      buttons.forEach(button => { button.disabled = true; });
+      try {
+        await action();
+      } catch (error) {
+        display('Request failed', { error: error.message });
+      } finally {
+        buttons.forEach(button => { button.disabled = false; });
+      }
+    }
+
+    credentials.addEventListener('submit', event => {
+      event.preventDefault();
+      run(actions[event.submitter?.dataset.action || 'session-login']);
+    });
+    document.querySelector('main').addEventListener('click', event => {
+      const button = event.target.closest('button[data-action]');
+      if (button) run(actions[button.dataset.action]);
+    });
+    if (location.pathname === '/oauth/callback') run(handleCallback);
+  </script>
+</body>
+</html>
